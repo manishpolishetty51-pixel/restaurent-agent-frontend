@@ -54,10 +54,13 @@ form button:disabled { opacity: .5; }
 .chips-row button:hover { border-color: var(--accent); }
 .chips-row button.own { border-style: dashed; color: var(--muted); }
 .answer { align-self: flex-start; width: 100%; max-width: 88%; padding: 10px 14px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--muted); display: flex; flex-direction: column; gap: 8px; }
-.answer.google { border-left-color: #4285f4; }
 .answer.jev { border-left-color: var(--accent); }
 .source-tag { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
-.answer.google .source-tag { color: #4285f4; }
 .answer.jev .source-tag { color: var(--accent); }
 .answer-text { white-space: pre-wrap; }
 .answer .badge { align-self: flex-start; }
+.answer.gemini { border-left-color: #4285f4; }
+.answer.gemini .source-tag { color: #4285f4; }
+.group-title { margin: 10px 0 6px; font-size: 13px; font-weight: 700; color: var(--muted); }
+.card.hit { border-color: var(--accent); }
+.dish-restaurant { margin-top: 8px; }

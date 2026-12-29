@@ -37,7 +37,11 @@ type Choice = Question["choices"][number];
 const choice = (key: string, label: string, description: string): Choice => ({ key, label, description, message: label });
 const question = (id: string, text: string, choices: Choice[], restartable = true): Question => ({
   id, type: "choice", text,
-  choices: restartable ? [...choices, choice("restart", RESTART_LABEL, "The user wants to start over")] : choices,
+  choices: [
+    ...choices,
+    choice("speciality_all", "Show all special dishes", "The user wants to see the special dishes of all cuisines"),
+    ...(restartable ? [choice("restart", RESTART_LABEL, "The user wants to start over")] : []),
+  ],
 });
 
 export function questionFor(state: State): Question {

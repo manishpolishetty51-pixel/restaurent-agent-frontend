@@ -1,16 +1,16 @@
 import "./style.css";
 import { questionFor } from "./demo";
-import { parseGoogle, StreamEvent, type GoogleResult, type Jev, type Question, type State, type ToolResult } from "./schemas";
+import { parseTools, StreamEvent, type Gemini, type Jev, type Question, type State, type ToolResult } from "./schemas";
 
 /*
  * Backend: restaurent-agent (FastAPI), a guided flow: cuisine -> restaurant -> date -> party size -> availability.
+ * Jev is the agent: it reads each answer, the backend runs the matching tool, and Jev replies.
  *   POST /chat   { message, history: [{role, content}], state? }
- *                -> { google: { source, reply, tool_calls: [{name, args, output}] },
- *                     jev:    { source, available, understood: {question_id, choice, confidence, method},
- *                               next_question: {id, text, choices: [{key, label, message}]} },
+ *                -> { jev: { source, available, understood: {question_id, choice, confidence, method},
+ *                            reply, tool_calls: [{name, args, output}],
+ *                            next_question: {id, text, choices: [{key, label, message}]} },
  *                     state }   <- sent back unchanged with the next request
  *   GET  /health -> { status: "ok" }
- * google = Gemini's answer; jev = how it read the user's answer + the next question to ask.
  * The user can click a choice (sends its `message`) or type freely.
  */
 
@@ -55,12 +55,13 @@ async function ask(message: string, onEvent: (e: StreamEvent) => void): Promise<
     throw new Error(detail ?? `Backend returned ${res.status}`);
   }
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  const newline = String.fromCharCode(10);
   let buf = "";
   for (;;) {
     const { value, done } = await reader.read();
     if (value) buf += value;
     let nl: number;
-    while ((nl = buf.indexOf(String.fromCharCode(10))) >= 0) {
+    while ((nl = buf.indexOf(newline)) >= 0) {
       const line = buf.slice(0, nl).trim();
       buf = buf.slice(nl + 1);
       if (line) onEvent(StreamEvent.parse(JSON.parse(line)));
@@ -126,6 +127,38 @@ function renderTool(t: ToolResult): HTMLElement {
       box.append(grid);
       break;
     }
+    case "get_specialities": {
+      if ("error" in c.output) { box.append(el("div", "msg bot err", c.output.error)); break; }
+      const { matched_dish, cuisines } = c.output;
+      if (matched_dish) {
+        // A single dish: just the dish and the restaurants that serve it.
+        for (const group of cuisines) {
+          for (const d of group.dishes) {
+            const card = el("div", "card hit");
+            card.append(el("h3", "", d.dish), el("div", "meta", `${group.cuisine} speciality · served at ${d.restaurants.length} restaurant${d.restaurants.length === 1 ? "" : "s"}`));
+            for (const r of d.restaurants) {
+              const line = el("div", "dish-restaurant");
+              line.append(el("strong", "", r.name), el("div", "meta", [`⭐ ${r.rating}`, r.price, r.hours, r.address].filter(Boolean).join("  ·  ")));
+              card.append(line);
+            }
+            grid.append(card);
+          }
+        }
+        box.append(grid);
+        break;
+      }
+      for (const group of cuisines) {
+        box.append(el("div", "group-title", `${group.cuisine} specialities`));
+        const cards = el("div", "cards");
+        for (const d of group.dishes) {
+          const card = el("div", "card");
+          card.append(el("h3", "", d.dish), el("div", "meta", `Served at: ${d.restaurants.map((r) => r.name).join(", ")}`));
+          cards.append(card);
+        }
+        box.append(cards);
+      }
+      break;
+    }
     default: {
       const _never: never = c;
       void _never;
@@ -134,17 +167,13 @@ function renderTool(t: ToolResult): HTMLElement {
   return box;
 }
 
-/** A labeled answer block: the tag says who produced it (Google Gemini or Jev). */
-function answerBlock(kind: "google" | "jev", source: string): HTMLElement {
-  const box = el("div", `answer ${kind}`);
-  box.append(el("div", "source-tag", source));
-  return box;
-}
-
-/** Jev's answer: how it read the user's last reply, plus the next question. Clicking a choice sends its `message`; typing works too. */
+/** Jev's answer: tool results, its reply, how it read the user's last answer, then the next question. Clicking a choice sends its `message`; typing works too. */
 function renderJev(jev: Jev | null, q: Question): HTMLElement {
-  const box = answerBlock("jev", jev?.source ?? "Jev");
+  const box = el("div", "answer jev");
+  box.append(el("div", "source-tag", jev?.source ?? "Jev"));
   if (jev) {
+    parseTools(jev.tool_calls).forEach((t) => box.append(renderTool(t)));
+    if (jev.reply) box.append(el("div", "answer-text", jev.reply));
     const u = jev.understood;
     if (!jev.available) {
       box.append(el("div", "badge bad", "Jev unavailable, matched by text"));
@@ -168,13 +197,18 @@ function renderJev(jev: Jev | null, q: Question): HTMLElement {
   return box;
 }
 
-/** Google Gemini's answer: tool results and its reply. */
-function renderGoogle(r: GoogleResult): HTMLElement | null {
-  if (!r.tools.length && !r.reply) return null;
-  const box = answerBlock("google", r.source);
-  r.tools.forEach((t) => box.append(renderTool(t)));
-  if (r.reply) box.append(el("div", "answer-text", r.reply));
+/** Gemini's follow-up, shown after Jev's block. */
+function renderGemini(g: Gemini): HTMLElement {
+  const box = el("div", "answer gemini");
+  box.append(el("div", "source-tag", g.source), el("div", "answer-text", g.reply));
   return box;
+}
+
+/** True when Jev's answer is the details of one dish (the get_specialities tool with a matched dish). */
+function isDishAnswer(jev: Jev): boolean {
+  return parseTools(jev.tool_calls).some(
+    (t) => t.ok && t.call.name === "get_specialities" && !("error" in t.call.output) && t.call.output.matched_dish !== null,
+  );
 }
 
 // ---------- Events ----------
@@ -190,16 +224,21 @@ async function send(text: string): Promise<void> {
   sendBtn.disabled = true;
   try {
     let reply = "";
+    let dishTurn = false; // this turn answers a single dish
     await ask(text, (e) => {
-      // Each answer is shown the moment it arrives, so whichever of Jev / Gemini is faster appears first.
       if (e.type === "jev") {
         state = e.state;
-        chat.insertBefore(renderJev(e.jev, e.jev.next_question), typing);
-      } else if (e.type === "google") {
-        const g = parseGoogle(e.google);
-        reply = g.reply;
-        const block = renderGoogle(g);
-        if (block) chat.insertBefore(block, typing);
+        reply = e.jev.reply;
+        dishTurn = isDishAnswer(e.jev);
+        // A new dish replaces the previous dish's details (and Gemini's comment on them).
+        if (dishTurn) document.querySelectorAll("[data-dish-turn]").forEach((n) => n.remove());
+        const block = renderJev(e.jev, e.jev.next_question);
+        if (dishTurn) block.dataset.dishTurn = "1";
+        chat.insertBefore(block, typing);
+      } else if (e.type === "gemini") {
+        const block = renderGemini(e.gemini);
+        if (dishTurn) block.dataset.dishTurn = "1";
+        chat.insertBefore(block, typing);
       } else {
         chat.insertBefore(el("div", "msg bot err", e.detail), typing);
       }

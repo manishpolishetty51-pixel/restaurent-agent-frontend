@@ -16,6 +16,23 @@ export const RestaurantDetails = z.object({
   speciality: z.string(),
 });
 
+/** In a single-dish answer the restaurants also carry address and hours. */
+const SpecialityRestaurant = RestaurantSummary.extend({
+  address: z.string().optional(),
+  hours: z.string().optional(),
+});
+
+export const Specialities = z.object({
+  query: z.string(),
+  matched_dish: z.string().nullable(),
+  cuisines: z.array(
+    z.object({
+      cuisine: z.string(),
+      dishes: z.array(z.object({ dish: z.string(), restaurants: z.array(SpecialityRestaurant) })),
+    }),
+  ),
+});
+
 export const ToolError = z.object({ error: z.string() });
 
 /** The backend sends every tool result as a string; list/dict results are JSON text. */
@@ -46,15 +63,13 @@ export const ToolCall = z.discriminatedUnion("name", [
     }),
     output: z.string(),
   }),
+  z.object({
+    name: z.literal("get_specialities"),
+    args: z.object({ query: z.string() }),
+    output: jsonText(z.union([Specialities, ToolError])),
+  }),
 ]);
 export type ToolCall = z.infer<typeof ToolCall>;
-
-// ---- `google`: Gemini's block of the /chat response ----
-export const Google = z.object({
-  source: z.string().default("Google Gemini"),
-  reply: z.string(),
-  tool_calls: z.array(z.unknown()),
-});
 
 // ---- Jev's question format (flow.py): clicking a choice sends its `message` ----
 export const Choice = z.object({
@@ -71,7 +86,7 @@ export const Question = z.object({
 });
 export type Question = z.infer<typeof Question>;
 
-// ---- `jev`: what Jev understood from the user's answer + the next question (jev_decision.py) ----
+// ---- `jev`: the agent. Its reading of the user's answer, its reply and tool calls, and the next question (jev_decision.py, flow.py) ----
 export const Jev = z.object({
   source: z.string().default("Jev"),
   available: z.boolean(),
@@ -81,6 +96,8 @@ export const Jev = z.object({
     confidence: z.number().nullable(),
     method: z.string(), // "jev" | "fallback"
   }),
+  reply: z.string(),
+  tool_calls: z.array(z.unknown()),
   next_question: Question,
 });
 export type Jev = z.infer<typeof Jev>;
@@ -91,28 +108,18 @@ export type State = z.infer<typeof State>;
 
 // ---- Full /chat response (main.py ChatResponse) ----
 export const ChatResponse = z.object({
-  google: Google,
   jev: Jev,
   state: State,
 });
+export type ChatResponse = z.infer<typeof ChatResponse>;
 
 export type ToolResult =
   | { ok: true; call: ToolCall }
   | { ok: false; name: string; raw: unknown; issues: string };
 
-export type AgentResult = {
-  source: string;
-  reply: string;
-  tools: ToolResult[];
-  jev: Jev | null;
-  state: State | null;
-};
-
-export type GoogleResult = { source: string; reply: string; tools: ToolResult[] };
-
-export function parseGoogle(input: unknown): GoogleResult {
-  const g = Google.parse(input);
-  const tools = g.tool_calls.map((raw): ToolResult => {
+/** Validate each tool call; one that does not match its schema is still shown, as raw JSON. */
+export function parseTools(calls: unknown[]): ToolResult[] {
+  return calls.map((raw): ToolResult => {
     const parsed = ToolCall.safeParse(raw);
     if (parsed.success) return { ok: true, call: parsed.data };
     const name = (raw as { name?: unknown } | null)?.name;
@@ -123,13 +130,19 @@ export function parseGoogle(input: unknown): GoogleResult {
       issues: parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; "),
     };
   });
-  return { source: g.source, reply: g.reply, tools };
 }
 
-/** One line of the /chat/stream response: Jev's and Gemini's answers arrive separately, whichever is ready first. */
+// ---- Gemini's follow-up, sent after Jev's answer (main.py gemini_follow_up) ----
+export const Gemini = z.object({
+  source: z.string().default("Google Gemini"),
+  reply: z.string(),
+});
+export type Gemini = z.infer<typeof Gemini>;
+
+/** One line of POST /chat/stream: Jev's answer first, then Gemini's follow-up. */
 export const StreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("jev"), jev: Jev, state: State }),
-  z.object({ type: z.literal("google"), google: Google }),
+  z.object({ type: z.literal("gemini"), gemini: Gemini }),
   z.object({ type: z.literal("error"), detail: z.string() }),
 ]);
 export type StreamEvent = z.infer<typeof StreamEvent>;
